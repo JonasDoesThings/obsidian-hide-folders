@@ -1,4 +1,4 @@
-import {App, Plugin, PluginSettingTab, setIcon, Setting, debounce} from "obsidian";
+import {App, Notice, Plugin, PluginSettingTab, setIcon, Setting, TFile, TFolder, debounce} from "obsidian";
 import {CompatQuickExplorer} from "./compat/compat-quickexplorer";
 
 export interface HideFoldersPluginSettings {
@@ -6,6 +6,7 @@ export interface HideFoldersPluginSettings {
   matchCaseInsensitive: boolean;
   addHiddenFoldersToObsidianIgnoreList: boolean;
   hideBottomStatusBarIndicatorText: boolean;
+  hideEmptyFolders: boolean;
   enableCompatQuickExplorer: boolean;
   attachmentFolderNames: string[];
 }
@@ -15,6 +16,7 @@ const DEFAULT_SETTINGS: HideFoldersPluginSettings = {
   matchCaseInsensitive: true,
   addHiddenFoldersToObsidianIgnoreList: false,
   hideBottomStatusBarIndicatorText: false,
+  hideEmptyFolders: false,
   enableCompatQuickExplorer: false,
   attachmentFolderNames: ["attachments"],
 };
@@ -24,14 +26,18 @@ export default class HideFoldersPlugin extends Plugin {
   ribbonIconButton!: HTMLElement;
   statusBarItem?: HTMLElement;
   mutationObserver!: MutationObserver;
+  recentlyEmptiedFolders: Map<string, number> = new Map();
+  nonEmptyFolders: Set<string> = new Set();
+  skipGracePeriod = false;
 
   private processFolders = debounce(async (recheckPreviouslyHiddenFolders?: boolean) => {
-    if(this.settings.attachmentFolderNames.length === 0) return;
+    if(this.settings.attachmentFolderNames.length === 0 && !this.settings.hideEmptyFolders) return;
 
     if(recheckPreviouslyHiddenFolders) {
-      activeDocument.querySelectorAll<HTMLElement>(".obsidian-hide-folders--hidden").forEach((folder) => {
-        folder.setCssProps({ height: "", overflow: "" });
+      activeDocument.querySelectorAll<HTMLElement>(".obsidian-hide-folders--hidden, .obsidian-hide-folders--empty-hidden").forEach((folder) => {
+        folder.setCssProps({ height: "", overflow: "", display: "" });
         folder.removeClass("obsidian-hide-folders--hidden");
+        folder.removeClass("obsidian-hide-folders--empty-hidden");
       });
     }
 
@@ -56,6 +62,55 @@ export default class HideFoldersPlugin extends Plugin {
         });
       });
     });
+
+    // Hide empty folders
+    if (this.settings.hideEmptyFolders) {
+      activeDocument.querySelectorAll<HTMLElement>(".nav-files-container .nav-folder-title[data-path]").forEach((titleEl) => {
+        const folderEl = titleEl.parentElement;
+        if (!folderEl) return;
+
+        // Skip folders already handled by the explicit hide list
+        if (folderEl.hasClass("obsidian-hide-folders--hidden")) return;
+
+        const folderPath = titleEl.getAttribute("data-path");
+        if (!folderPath) return;
+
+        // Skip folders currently being renamed
+        if (folderEl.querySelector("input, .nav-folder-title-content[contenteditable]")) return;
+
+        if (this.isFolderEmpty(folderPath)) {
+          // A folder that just became empty (it had files when last seen) stays visible for a grace
+          // period, so the user has time to add files. One that was already empty (at startup, after
+          // a settings change, or after a toggle) hides at once.
+          if (this.nonEmptyFolders.delete(folderPath) && this.settings.areFoldersHidden && !this.skipGracePeriod) {
+            this.recentlyEmptiedFolders.set(folderPath, Date.now());
+            window.setTimeout(() => {
+              this.processFolders();
+            }, 10000);
+          }
+          const emptiedAt = this.recentlyEmptiedFolders.get(folderPath);
+          if (emptiedAt !== undefined) {
+            if (Date.now() - emptiedAt < 10000) return;
+            this.recentlyEmptiedFolders.delete(folderPath);
+          }
+
+          folderEl.addClass("obsidian-hide-folders--empty-hidden");
+          folderEl.setCssProps({
+            height: this.settings.areFoldersHidden ? "0" : "",
+            display: this.settings.areFoldersHidden ? "none" : "",
+            overflow: this.settings.areFoldersHidden ? "hidden" : "",
+          });
+        } else {
+          // Folder has files: clear any grace period, remember it for when it empties, and show it
+          this.recentlyEmptiedFolders.delete(folderPath);
+          this.nonEmptyFolders.add(folderPath);
+          if (folderEl.hasClass("obsidian-hide-folders--empty-hidden")) {
+            folderEl.setCssProps({ height: "", display: "", overflow: "" });
+            folderEl.removeClass("obsidian-hide-folders--empty-hidden");
+          }
+        }
+      });
+    }
   }, 10, false);
 
   getQuerySelectorStringForFolderName(folderName: string) {
@@ -68,8 +123,25 @@ export default class HideFoldersPlugin extends Plugin {
     }
   }
 
+  isFolderEmpty(folderPath: string): boolean {
+    const abstractFile = this.app.vault.getAbstractFileByPath(folderPath);
+    if (!(abstractFile instanceof TFolder)) return false;
+
+    for (const child of abstractFile.children) {
+      if (child instanceof TFile) return false;
+      if (child instanceof TFolder && !this.isFolderEmpty(child.path)) return false;
+    }
+
+    return true;
+  }
+
   async toggleFunctionality() {
     this.settings.areFoldersHidden = !this.settings.areFoldersHidden;
+    this.recentlyEmptiedFolders.clear();
+    // Toggling hides empty folders at once, without the grace period. The folders get processed
+    // more than once after a toggle (debounced runs), so this stays on a moment rather than one run.
+    this.skipGracePeriod = true;
+    window.setTimeout(() => { this.skipGracePeriod = false; }, 500);
     this.ribbonIconButton.ariaLabel = this.settings.areFoldersHidden ? "Show hidden folders" : "Hide hidden folders again";
     setIcon(this.ribbonIconButton, this.settings.areFoldersHidden ? "eye" : "eye-off");
     if(this.statusBarItem) {
@@ -78,6 +150,23 @@ export default class HideFoldersPlugin extends Plugin {
     this.processFolders();
     await this.saveSettings();
     await this.updateObsidianIgnoreList();
+  }
+
+  async hideFolder(path: string) {
+    const names = this.settings.attachmentFolderNames.filter(n => n.trim() !== "");
+    if (!names.includes(path)) names.push(path);
+    this.settings.attachmentFolderNames = names;
+    await this.saveSettings();
+    await this.updateObsidianIgnoreList();
+    new Notice(this.settings.areFoldersHidden ? `Hid ${path}` : `Added ${path} to the hidden folders`);
+  }
+
+  async unhideFolder(path: string) {
+    await this.removeSpecificFoldersFromObsidianIgnoreList([path]);
+    this.settings.attachmentFolderNames = this.settings.attachmentFolderNames.filter(n => n !== path);
+    await this.saveSettings();
+    await this.updateObsidianIgnoreList();
+    new Notice(`No longer hiding ${path}`);
   }
 
   createIgnoreListRegExpForFolderName(rawFolderName: string) {
@@ -160,6 +249,17 @@ export default class HideFoldersPlugin extends Plugin {
       },
     });
 
+    // Right-click a folder: add it to (or take it off) the list of folders to hide.
+    this.registerEvent(this.app.workspace.on("file-menu", (menu, file) => {
+      if (!(file instanceof TFolder) || file.isRoot()) return;
+      const listed = this.settings.attachmentFolderNames.includes(file.path);
+      menu.addItem(item => item
+        .setTitle(listed ? "Stop hiding folder" : "Hide folder")
+        .setIcon(listed ? "eye" : "eye-off")
+        .setSection("action")
+        .onClick(() => void (listed ? this.unhideFolder(file.path) : this.hideFolder(file.path))));
+    }));
+
     // This adds a settings tab so the user can configure various aspects of the plugin
     this.addSettingTab(new HideFoldersPluginSettingTab(this.app, this));
 
@@ -183,9 +283,20 @@ export default class HideFoldersPlugin extends Plugin {
     });
     this.mutationObserver.observe(window.document, {childList: true, subtree: true});
 
-    // used for re-processing folders when a folder is newly created or renamed
+    // used for re-processing folders when a folder is newly created, renamed, or files are added/removed
     this.registerEvent(this.app.vault.on("rename", () => {
-      // small delay is needed, otherwise the new folder won't get picked-up yet when calling processFolders
+      window.setTimeout(() => {
+        this.processFolders();
+      }, 10);
+    }));
+
+    this.registerEvent(this.app.vault.on("create", () => {
+      window.setTimeout(() => {
+        this.processFolders();
+      }, 10);
+    }));
+
+    this.registerEvent(this.app.vault.on("delete", () => {
       window.setTimeout(() => {
         this.processFolders();
       }, 10);
@@ -267,6 +378,16 @@ class HideFoldersPluginSettingTab extends PluginSettingTab {
           await this.plugin.updateObsidianIgnoreList();
       }));
 
+    new Setting(containerEl)
+      .setName("Hide empty folders")
+      .setDesc("Automatically hide folders that contain no files. They will reappear when files are added. Folders in the explicit hide list above are always hidden regardless.")
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.hideEmptyFolders)
+        .onChange(async (value) => {
+          this.plugin.settings.hideEmptyFolders = value;
+          await this.plugin.saveSettings();
+      }));
+
    new Setting(containerEl)
       .setName("Add hidden folders to Obsidian exclusion-list")
       .setDesc("Excluded files will be hidden in search, graph view, and unlinked mentions, less noticeable in quick switcher and link suggestions.")
@@ -298,17 +419,17 @@ class HideFoldersPluginSettingTab extends PluginSettingTab {
     containerEl.createEl("br");
 
     new Setting(containerEl)
-      .setName("GitHub")
-      .setDesc("Report issues or ideas, see the source code and contribute.")
-      .addButton(button =>  button
-        .buttonEl.innerHTML = '<a href="https://github.com/JonasDoesThings/obsidian-hide-folders" target="_blank">obsidian-hide-folders</a>',
+      .setName("GitHub (fork)")
+      .setDesc("This is a fork of JonasDoesThings/obsidian-hide-folders. Report issues for this fork here:")
+      .addButton(button => button
+        .buttonEl.innerHTML = '<a href="https://github.com/titandrive/obsidian-hide-folders" target="_blank">titandrive/obsidian-hide-folders</a>',
       );
 
     new Setting(containerEl)
-      .setName("Donate")
-      .setDesc("If you like this open-source plugin, consider a small tip to support my unpaid work.")
-      .addButton((button) => button
-        .buttonEl.outerHTML = "<a href='https://www.buymeacoffee.com/jonasdoesthings' target='_blank'><img src='https://cdn.buymeacoffee.com/buttons/default-orange.png' alt='Buy Me A Coffee' height='27' width='116'></a>",
+      .setName("Original plugin")
+      .setDesc("The original plugin by JonasDoesThings:")
+      .addButton(button => button
+        .buttonEl.innerHTML = '<a href="https://github.com/JonasDoesThings/obsidian-hide-folders" target="_blank">JonasDoesThings/obsidian-hide-folders</a>',
       );
 
     containerEl.createEl("br");
