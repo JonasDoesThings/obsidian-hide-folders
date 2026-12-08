@@ -1,7 +1,7 @@
 {
 	"id": "hide-folders",
 	"name": "Hide Folders",
-	"version": "1.6.0",
+	"version": "1.6.1",
 	"minAppVersion": "1.7.2",
 	"description": "Hides & Toggles configured folders (e.g. attachments folders).",
 	"author": "JonasDoesThings",
