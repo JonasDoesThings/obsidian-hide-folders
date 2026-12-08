@@ -12,11 +12,9 @@ export interface DocumentSelectorCompatLayer {
   shouldMutationRecordTriggerFolderReProcessing: (mutationRecord: MutationRecord) => boolean;
 }
 
-const HIDDEN_CLASS = "obsidian-hide-folders--hidden";
-
 /**
  * Applies a DocumentSelectorCompatLayer: watches the document while the layer is
- * enabled and hides matching elements with inline styles.
+ * enabled and hides matching elements.
  */
 export class CompatLayerController {
   private readonly layer: DocumentSelectorCompatLayer;
@@ -69,8 +67,7 @@ export class CompatLayerController {
 
   private clear() {
     for (const element of this.hiddenElements) {
-      element.setCssProps({height: "", display: "", overflow: ""});
-      element.removeClass(HIDDEN_CLASS);
+      element.show();
     }
     this.hiddenElements.clear();
   }
@@ -84,8 +81,8 @@ export class CompatLayerController {
       if (getFolderNameWithoutPrefix(folderName).trim() === "") continue;
       const selector = this.layer.getAdditionalDocumentSelectorStringForFolder(folderName, settings);
       window.document.querySelectorAll<HTMLElement>(selector).forEach(element => {
-        element.addClass(HIDDEN_CLASS);
-        element.setCssProps({height: "0", display: "none", overflow: "hidden"});
+        if (element.style.display === "none") return;
+        element.hide();
         this.hiddenElements.add(element);
       });
     }

@@ -1,4 +1,4 @@
-import {App, Plugin, PluginSettingTab, TAbstractFile, TFolder, setIcon, Setting} from "obsidian";
+import {App, Plugin, PluginSettingTab, TAbstractFile, TFolder, setIcon, Setting, type SettingDefinitionItem} from "obsidian";
 import {CompatQuickExplorer} from "./compat/compat-quickexplorer";
 import {CompatLayerController} from "./compat/compatlayer";
 import {
@@ -250,114 +250,160 @@ class HideFoldersPluginSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  display(): void {
+  override getSettingDefinitions() {
+    return [
+      {
+        name: "Folders to hide",
+        desc: "Enter one exact folder name or rule per line. Use startsWith::prefix or endsWith::suffix for partial matches.",
+        render: (setting) => {
+          setting.addTextArea(text => text
+            .setPlaceholder("One folder name or rule per line")
+            .setValue(this.plugin.settings.attachmentFolderNames.join("\n"))
+            .onChange(async (value) => {
+              const folderNames = value.split("\n");
+              const removedFolders = this.plugin.settings.attachmentFolderNames.filter(name => !folderNames.includes(name));
+              await this.plugin.removeSpecificFoldersFromObsidianIgnoreList(removedFolders);
+              this.plugin.settings.attachmentFolderNames = folderNames;
+              await this.plugin.saveSettings();
+              await this.plugin.updateObsidianIgnoreList();
+            }));
+        },
+      },
+      {
+        name: "Ignore case",
+        desc: "Treat uppercase and lowercase letters as equivalent when matching folder names.",
+        render: (setting) => {
+          setting.addToggle(toggle => toggle
+            .setValue(this.plugin.settings.matchCaseInsensitive)
+            .onChange(async (value) => {
+              // Remove exclusions built with the previous case matching mode.
+              await this.plugin.removeSpecificFoldersFromObsidianIgnoreList(this.plugin.settings.attachmentFolderNames);
+              this.plugin.settings.matchCaseInsensitive = value;
+              await this.plugin.saveSettings();
+              await this.plugin.updateObsidianIgnoreList();
+            }));
+        },
+      },
+      {
+        name: "Hide folders",
+        desc: "Hide folders that match the configured rules.",
+        render: (setting) => {
+          setting.addToggle(toggle => toggle
+            .setValue(this.plugin.settings.areFoldersHidden)
+            .onChange(async (value) => {
+              this.plugin.settings.areFoldersHidden = value;
+              await this.plugin.saveSettings();
+              await this.plugin.updateObsidianIgnoreList();
+            }));
+        },
+      },
+      {
+        name: "Add hidden folders to excluded files",
+        desc: "Hide matching files from search, graph view, and unlinked mentions. Make them less prominent in the quick switcher and link suggestions.",
+        render: (setting) => {
+          setting.addToggle(toggle => toggle
+            .setValue(this.plugin.settings.addHiddenFoldersToObsidianIgnoreList)
+            .onChange(async (value) => {
+              this.plugin.settings.addHiddenFoldersToObsidianIgnoreList = value;
+              await this.plugin.saveSettings();
+              await this.plugin.updateObsidianIgnoreList(!value);
+            }));
+        },
+      },
+      {
+        name: "Hide status bar indicator",
+        desc: "Remove the status bar message shown while the configured folders are hidden.",
+        render: (setting) => {
+          setting.addToggle(toggle => toggle
+            .setValue(this.plugin.settings.hideBottomStatusBarIndicatorText)
+            .onChange(async (value) => {
+              this.plugin.settings.hideBottomStatusBarIndicatorText = value;
+              if (value) {
+                this.plugin.statusBarItem?.remove();
+                this.plugin.statusBarItem = undefined;
+              } else {
+                this.plugin.createBottomStatusBarIndicatorTextItem();
+              }
+              await this.plugin.saveSettings();
+            }));
+        },
+      },
+      {
+        name: "GitHub",
+        desc: "Report issues, share ideas, browse the source code, or contribute.",
+        searchable: false,
+        render: (setting) => {
+          setting.setClass("mod-action");
+          const link = setting.controlEl.createEl("a", {
+            cls: "external-link",
+            text: "View repository",
+            href: "https://github.com/JonasDoesThings/obsidian-hide-folders",
+            attr: {target: "_blank", rel: "noopener noreferrer"},
+          });
+          setting.settingEl.addEventListener("click", (event) => {
+            if (!event.composedPath().includes(link)) link.click();
+          });
+        },
+      },
+      {
+        name: "Donate",
+        desc: "Support development of this plugin with a tip.",
+        searchable: false,
+        render: (setting) => {
+          setting.addButton(button => {
+            button.setCta().setButtonText("Buy me a coffee").onClick(() => {
+              button.buttonEl.win.open("https://www.buymeacoffee.com/jonasdoesthings", "_blank", "noopener,noreferrer");
+            });
+            button.buttonEl.setCssProps({
+              "--interactive-accent": "#ff813f",
+              "--interactive-accent-hover": "#ff9b66",
+              "--text-on-accent": "#24140b",
+              "--input-height": "36px",
+            });
+            const icon = button.buttonEl.createSpan({prepend: true, attr: {"aria-hidden": "true"}});
+            setIcon(icon, "coffee");
+            icon.appendText("\u00a0");
+          });
+        },
+      },
+      {
+        type: "page",
+        name: "Experimental settings",
+        items: [
+          {
+            name: "Quick Explorer compatibility",
+            desc: "Apply the folder hiding rules in the Quick Explorer community plugin by pjeby.",
+            render: (setting) => {
+              setting.addToggle(toggle => toggle
+                .setValue(this.plugin.settings.enableCompatQuickExplorer)
+                .onChange(async (value) => {
+                  this.plugin.settings.enableCompatQuickExplorer = value;
+                  await this.plugin.saveSettings();
+                }));
+            },
+          },
+        ],
+      },
+    ] satisfies SettingDefinitionItem[];
+  }
+
+  // Obsidian versions before 1.13 use display() to render the settings tab.
+  override display(): void {
     const {containerEl} = this;
     containerEl.empty();
 
-    new Setting(containerEl)
-      .setName("Folders to hide")
-      // eslint-disable-next-line obsidianmd/ui/sentence-case
-      .setDesc("The names of the folders to hide, one per line. Either exact folder-names, startsWith::FOLDERPREFIX, or endsWith::FOLDERSUFFIX")
-      .addTextArea(text => text
-        // eslint-disable-next-line obsidianmd/ui/sentence-case
-        .setPlaceholder("attachments\nendsWith::_attachments")
-        .setValue(this.plugin.settings.attachmentFolderNames.join("\n"))
-        .onChange(async (value) => {
-          const newSettingsValue = value.split("\n");
-          // remove removed folders from exclude list too
-          await this.plugin.removeSpecificFoldersFromObsidianIgnoreList(this.plugin.settings.attachmentFolderNames.filter(e => !newSettingsValue.includes(e)));
-          this.plugin.settings.attachmentFolderNames = newSettingsValue;
-          await this.plugin.saveSettings();
-          await this.plugin.updateObsidianIgnoreList();
-      }));
-
-    new Setting(containerEl)
-      .setName("Ignore upper/lowercase")
-      // eslint-disable-next-line obsidianmd/ui/sentence-case
-      .setDesc("If enabled, 'SOMEFOLDER', 'someFolder', or 'sOmeFoldEr' will all be treated the same and matched.")
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.matchCaseInsensitive)
-        .onChange(async (value) => {
-          // remove all folders and re-add them later in the update function
-          await this.plugin.removeSpecificFoldersFromObsidianIgnoreList(this.plugin.settings.attachmentFolderNames);
-          this.plugin.settings.matchCaseInsensitive = value;
-          await this.plugin.saveSettings();
-          await this.plugin.updateObsidianIgnoreList();
-      }));
-
-    new Setting(containerEl)
-      .setName("Hide folders")
-      .setDesc("If the configured folders should be hidden or not")
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.areFoldersHidden)
-        .onChange(async (value) => {
-          this.plugin.settings.areFoldersHidden = value;
-          await this.plugin.saveSettings();
-          await this.plugin.updateObsidianIgnoreList();
-      }));
-
-   new Setting(containerEl)
-      .setName("Add hidden folders to Obsidian exclusion-list")
-      .setDesc("Excluded files will be hidden in search, graph view, and unlinked mentions, less noticeable in quick switcher and link suggestions.")
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.addHiddenFoldersToObsidianIgnoreList)
-        .onChange(async (value) => {
-          this.plugin.settings.addHiddenFoldersToObsidianIgnoreList = value;
-          await this.plugin.saveSettings();
-          await this.plugin.updateObsidianIgnoreList(!value);
-      }));
-
-   new Setting(containerEl)
-     // eslint-disable-next-line obsidianmd/ui/sentence-case
-      .setName("Hide bottom status-bar \"Folders are Hidden\" indicator")
-      .setDesc("If enable there will be no bottom-bar indicator-text telling you if this plugin is active.")
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.hideBottomStatusBarIndicatorText)
-        .onChange(async (value) => {
-          this.plugin.settings.hideBottomStatusBarIndicatorText = value;
-          if(value) {
-            this.plugin.statusBarItem?.remove();
-            this.plugin.statusBarItem = undefined;
-          } else {
-            this.plugin.createBottomStatusBarIndicatorTextItem();
-          }
-          await this.plugin.saveSettings();
-      }));
-
-    containerEl.createEl("br");
-
-    new Setting(containerEl)
-      .setName("GitHub")
-      .setDesc("Report issues or ideas, see the source code and contribute.")
-      .addButton(button =>  button
-        .buttonEl.innerHTML = '<a href="https://github.com/JonasDoesThings/obsidian-hide-folders" target="_blank">obsidian-hide-folders</a>',
-      );
-
-    new Setting(containerEl)
-      .setName("Donate")
-      .setDesc("If you like this open-source plugin, consider a small tip to support my unpaid work.")
-      .addButton((button) => button
-        .buttonEl.outerHTML = "<a href='https://www.buymeacoffee.com/jonasdoesthings' target='_blank'><img src='https://cdn.buymeacoffee.com/buttons/default-orange.png' alt='Buy Me A Coffee' height='27' width='116'></a>",
-      );
-
-    containerEl.createEl("br");
-
-    const experimentalSettingsContainerEl = containerEl.createEl("details");
-    const experimentalSettingsTitleEl = experimentalSettingsContainerEl.createEl("summary");
-    // eslint-disable-next-line obsidianmd/ui/sentence-case
-    experimentalSettingsTitleEl.innerText = "Experimental & Unstable Settings";
-
-    new Setting(experimentalSettingsContainerEl)
-      .setName("Compatibility: quick-explorer by pjeby")
-      // eslint-disable-next-line obsidianmd/ui/sentence-case
-      .setDesc("Also hide hidden folders in the https://github.com/pjeby/quick-explorer plugin. Not affiliated with quick-explorer's author.")
-      .addToggle(toggle => toggle
-        .setValue(this.plugin.settings.enableCompatQuickExplorer)
-        .onChange(async (value) => {
-          this.plugin.settings.enableCompatQuickExplorer = value;
-          await this.plugin.saveSettings();
-        }));
-
+    for (const definition of this.getSettingDefinitions()) {
+      if (definition.type === "page") {
+        const details = containerEl.createEl("details");
+        details.createEl("summary", {text: definition.name});
+        for (const {name, desc, render} of definition.items) {
+          render(new Setting(details).setName(name).setDesc(desc));
+        }
+      } else {
+        const {name, desc, render} = definition;
+        render(new Setting(containerEl).setName(name).setDesc(desc));
+      }
+    }
   }
 }
 

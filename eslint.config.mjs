@@ -4,11 +4,11 @@ import { globalIgnores } from "eslint/config";
 
 export default tseslint.config(
 	{
+		files: ["**/*.ts", "manifest.json"],
 		languageOptions: {
 			parserOptions: {
 				projectService: {
 					allowDefaultProject: [
-						"eslint.config.js",
 						"manifest.json",
 					],
 				},
@@ -16,6 +16,8 @@ export default tseslint.config(
 				extraFileExtensions: [".json"],
 			},
 		},
+	},
+	{
     rules: {
       "semi": [
         "error",

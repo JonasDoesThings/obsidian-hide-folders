@@ -23,13 +23,15 @@ export const CompatQuickExplorer: DocumentSelectorCompatLayer = {
       if (!addedNode.tagName) continue;
 
       if(addedNode.classList.contains("qe-popup-menu")) {
-        // only changing the position of the most top-level menu is enough
-        const firstQePopUpMenu = activeDocument.getElementsByClassName("qe-popup-menu")[0] as HTMLElement;
-
-        if(!firstQePopUpMenu) return true;
-        firstQePopUpMenu.setCssProps({
+        // Anchor the root menu above the status bar as its visible rows change.
+        const doc = addedNode.ownerDocument;
+        const rootMenu = doc.querySelector<HTMLElement>(".qe-popup-menu");
+        if (!rootMenu) return true;
+        const statusBar = doc.querySelector(".status-bar")?.getBoundingClientRect();
+        const bottom = statusBar?.height ? Math.max(0, rootMenu.win.innerHeight - statusBar.top) : 0;
+        rootMenu.setCssProps({
           top: "",
-          bottom: "1.7rem",
+          bottom: `${bottom}px`,
         });
 
         return true;
