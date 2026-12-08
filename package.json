@@ -23,7 +23,7 @@
 		"esbuild": "0.21.5",
 		"eslint": "^10.3.0",
 		"eslint-plugin-obsidianmd": "^0.2.9",
-		"obsidian": "latest",
+		"obsidian": "1.7.2",
 		"typescript": "6.0.3",
 		"typescript-eslint": "^8.59.2"
 	},
