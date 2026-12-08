@@ -1,5 +1,15 @@
-import {App, Plugin, PluginSettingTab, setIcon, Setting, debounce} from "obsidian";
+import {App, Plugin, PluginSettingTab, TAbstractFile, TFolder, setIcon, Setting} from "obsidian";
 import {CompatQuickExplorer} from "./compat/compat-quickexplorer";
+import {CompatLayerController} from "./compat/compatlayer";
+import {
+  clearHiddenSelection,
+  ExplorerItemFilter,
+  FileExplorerView,
+  filterFileExplorer,
+  isFilterableFileExplorer,
+  isHidden,
+  refreshFileExplorer,
+} from "./file-explorer";
 
 export interface HideFoldersPluginSettings {
   areFoldersHidden: boolean;
@@ -23,48 +33,39 @@ export default class HideFoldersPlugin extends Plugin {
   settings!: HideFoldersPluginSettings;
   ribbonIconButton!: HTMLElement;
   statusBarItem?: HTMLElement;
-  mutationObserver!: MutationObserver;
+  private readonly quickExplorer = new CompatLayerController(CompatQuickExplorer, () => this.settings);
+  private unloaded = false;
+  private warnedUnsupportedExplorer = false;
+  private readonly fileExplorerFilters = new Map<FileExplorerView, () => void>();
+  private explorerItemFilter?: ExplorerItemFilter;
 
-  private processFolders = debounce(async (recheckPreviouslyHiddenFolders?: boolean) => {
-    if(this.settings.attachmentFolderNames.length === 0) return;
-
-    if(recheckPreviouslyHiddenFolders) {
-      activeDocument.querySelectorAll<HTMLElement>(".obsidian-hide-folders--hidden").forEach((folder) => {
-        folder.setCssProps({ height: "", overflow: "" });
-        folder.removeClass("obsidian-hide-folders--hidden");
-      });
+  private syncFileExplorers(refresh = false) {
+    if (this.unloaded) return;
+    const views: FileExplorerView[] = [];
+    for (const leaf of this.app.workspace.getLeavesOfType("file-explorer")) {
+      if (leaf.isDeferred) continue;
+      if (!isFilterableFileExplorer(leaf.view)) {
+        if (!this.warnedUnsupportedExplorer) {
+          this.warnedUnsupportedExplorer = true;
+          console.error("[obsidian-hide-folders] failed to hook file explorer. the API surface probably changed in an update. please report to https://github.com/JonasDoesThings/obsidian-hide-folders/issues");
+        }
+        continue;
+      }
+      views.push(leaf.view);
     }
 
-    this.settings.attachmentFolderNames.forEach(folderName => {
-      if(getFolderNameWithoutPrefix(folderName) === "") return;
+    for (const [view, unfilter] of this.fileExplorerFilters) {
+      if (views.includes(view)) continue;
+      unfilter();
+      this.fileExplorerFilters.delete(view);
+    }
 
-      const folderElements = activeDocument.querySelectorAll<HTMLElement>([
-        this.getQuerySelectorStringForFolderName(folderName),
-        this.settings.enableCompatQuickExplorer ? CompatQuickExplorer.getAdditionalDocumentSelectorStringForFolder?.(folderName, this.settings) : null,
-      ].filter((o) => o != null).join(", "));
-
-      folderElements.forEach((folder) => {
-        if (!folder) {
-          return;
-        }
-
-        folder.addClass("obsidian-hide-folders--hidden");
-        folder.setCssProps({
-          height: this.settings.areFoldersHidden ? "0" : "",
-          display: this.settings.areFoldersHidden ? "none" : "",
-          overflow: this.settings.areFoldersHidden ? "hidden" : "",
-        });
-      });
-    });
-  }, 10, false);
-
-  getQuerySelectorStringForFolderName(folderName: string) {
-    if(folderName.toLowerCase().startsWith("endswith::")) {
-      return `.nav-files-container *:has(> [data-path$="${getFolderNameWithoutPrefix(folderName)}"${this.settings.matchCaseInsensitive ? " i" : ""}])`;
-    } else if(folderName.toLowerCase().startsWith("startswith::")) {
-      return `.nav-files-container *:has(> .nav-folder-title[data-path^="${getFolderNameWithoutPrefix(folderName)}"${this.settings.matchCaseInsensitive ? " i" : ""}]), .nav-files-container *:has(> .nav-folder-title[data-path*="/${getFolderNameWithoutPrefix(folderName)}"${this.settings.matchCaseInsensitive ? " i" : ""}])`;
-    } else {
-      return `.nav-files-container *:has(> [data-path$="/${folderName.trim()}"${this.settings.matchCaseInsensitive ? " i" : ""}]), .nav-files-container *:has(> [data-path="${folderName.trim()}"${this.settings.matchCaseInsensitive ? " i" : ""}])`;
+    for (const view of views) {
+      if (!this.fileExplorerFilters.has(view)) {
+        this.fileExplorerFilters.set(view, filterFileExplorer(view, () => this.explorerItemFilter));
+      } else if (refresh) {
+        refreshFileExplorer(view, this.explorerItemFilter);
+      }
     }
   }
 
@@ -75,7 +76,6 @@ export default class HideFoldersPlugin extends Plugin {
     if(this.statusBarItem) {
       this.statusBarItem.setText(this.settings.areFoldersHidden ? "Configured folders are hidden" : "");
     }
-    this.processFolders();
     await this.saveSettings();
     await this.updateObsidianIgnoreList();
   }
@@ -141,6 +141,7 @@ export default class HideFoldersPlugin extends Plugin {
 
   async onload() {
     await this.loadSettings();
+    this.compileFolderMatchers();
 
     // This creates an icon in the left ribbon.
     this.ribbonIconButton = this.addRibbonIcon(this.settings.areFoldersHidden ? "eye" : "eye-off", this.settings.areFoldersHidden ? "Show hidden folders" : "Hide hidden folders again", () => {
@@ -163,44 +164,37 @@ export default class HideFoldersPlugin extends Plugin {
     // This adds a settings tab so the user can configure various aspects of the plugin
     this.addSettingTab(new HideFoldersPluginSettingTab(this.app, this));
 
-    // used for re-processing folders when a folder is expanded in the file-navigator
-    this.mutationObserver = new MutationObserver((mutationRecord) => {
-      const feClasses = [
-        "nav-folder",
-        "nav-files-container",
-      ];
-
-      // check if any of the mutationRecords fulfills the conditions for us to call processFolders
-      const shouldTriggerProcessFolders = mutationRecord.some((record) => {
-        if(feClasses.some(c => record.target?.parentElement?.classList.contains(c))) return true;
-        if(this.settings.enableCompatQuickExplorer && CompatQuickExplorer.shouldMutationRecordTriggerFolderReProcessing?.(record)) return true;
-
-        return false;
-      });
-
-      if(!shouldTriggerProcessFolders) return;
-      this.processFolders();
-    });
-    this.mutationObserver.observe(window.document, {childList: true, subtree: true});
-
-    // used for re-processing folders when a folder is newly created or renamed
-    this.registerEvent(this.app.vault.on("rename", () => {
-      // small delay is needed, otherwise the new folder won't get picked-up yet when calling processFolders
-      window.setTimeout(() => {
-        this.processFolders();
-      }, 10);
+    this.registerEvent(this.app.vault.on("rename", file => {
+      // Obsidian re-sorts the explorer by itself after create/rename (verified via debug
+      // logging), so visibility needs no refresh here. We only drop a just-hidden item from
+      // the selection/focus so keyboard actions like Delete can't hit an invisible item.
+      if (this.explorerItemFilter && isHidden(file, this.explorerItemFilter)) {
+        for (const view of this.fileExplorerFilters.keys()) {
+          clearHiddenSelection(view, this.explorerItemFilter);
+        }
+      }
+      this.quickExplorer.refresh();
     }));
 
+    this.registerEvent(this.app.workspace.on("layout-change", () => this.syncFileExplorers()));
+    this.registerEvent(this.app.workspace.on("active-leaf-change", leaf => {
+      if (leaf?.getViewState().type !== "file-explorer") return;
+      void leaf.loadIfDeferred().then(() => this.syncFileExplorers());
+    }));
     this.app.workspace.onLayoutReady(() => {
-      if(!this.settings.areFoldersHidden) return;
-      window.setTimeout(() => {
-        this.processFolders();
-      }, 1000);
+      this.syncFileExplorers();
+      this.quickExplorer.sync();
     });
   }
 
   onunload() {
-    this.mutationObserver.disconnect();
+    this.unloaded = true;
+    this.quickExplorer.destroy();
+    for (const [view, unfilter] of this.fileExplorerFilters) {
+      unfilter();
+      refreshFileExplorer(view);
+    }
+    this.fileExplorerFilters.clear();
   }
 
   async loadSettings() {
@@ -208,8 +202,43 @@ export default class HideFoldersPlugin extends Plugin {
   }
 
   async saveSettings() {
+    this.compileFolderMatchers();
+    this.syncFileExplorers(true);
+    this.quickExplorer.sync();
     await this.saveData(this.settings);
-    this.processFolders(true);
+  }
+
+  private compileFolderMatchers() {
+    this.explorerItemFilter = undefined;
+    if (!this.settings.areFoldersHidden) return;
+
+    const normalize = this.settings.matchCaseInsensitive
+      ? (value: string) => value.toLowerCase()
+      : (value: string) => value;
+    const matchers: Array<(path: string, file: TAbstractFile) => boolean> = [];
+    for (const folderName of this.settings.attachmentFolderNames) {
+      const pattern = getFolderNameWithoutPrefix(folderName).trim();
+      if (pattern === "") continue;
+
+      const value = normalize(pattern);
+      const pathSegment = "/" + value;
+      const rule = folderName.toLowerCase();
+      // Preserve prior selector semantics: startsWith:: matches folders only,
+      // while endsWith:: and exact rules match both folders and files.
+      if (rule.startsWith("startswith::")) {
+        matchers.push((path, file) => file instanceof TFolder && (path.startsWith(value) || path.includes(pathSegment)));
+      } else if (rule.startsWith("endswith::")) {
+        matchers.push(path => path.endsWith(value));
+      } else {
+        matchers.push(path => path === value || path.endsWith(pathSegment));
+      }
+    }
+    if (matchers.length > 0) {
+      this.explorerItemFilter = file => {
+        const path = normalize(file.path);
+        return matchers.some(matches => matches(path, file));
+      };
+    }
   }
 }
 

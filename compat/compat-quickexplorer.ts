@@ -5,6 +5,8 @@ import {getFolderNameWithoutPrefix, HideFoldersPluginSettings} from "../main";
  * Compatibility for https://github.com/pjeby/quick-explorer/
  */
 export const CompatQuickExplorer: DocumentSelectorCompatLayer = {
+  isEnabled: (pluginSettings) => pluginSettings.enableCompatQuickExplorer,
+
   getAdditionalDocumentSelectorStringForFolder: function (folderName: string, pluginSettings: HideFoldersPluginSettings): string {
     if(folderName.toLowerCase().startsWith("endswith::")) {
       return `.is-qe-folder[data-file-path$="${getFolderNameWithoutPrefix(folderName)}"${pluginSettings.matchCaseInsensitive ? " i" : ""}]`;
